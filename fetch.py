@@ -1,22 +1,44 @@
 # -*- coding: utf-8 -*-
 """每日自动更新入口（GitHub Actions 调用）：
-1) 抓列表页取最新 id；2) 已收录则无更新退出；3) 抓新期并入 _raw.json；
-4) 重建 data.json 与 index.html（保留最近 7 天）。
+1) 抓列表页取最新 id；列表页故障时按 id 向后兜底探测正文期；
+2) 已收录则无更新退出；3) 抓新期并入 _raw.json；
+4) 重建 data.json 与 index.html（保留最近 30 天）。
+容错：任何单期/列表失败都不中断整体流程，不把 workflow 标红；现有数据保留，次日重试。
 """
-import html as _html, io, json, os, re, subprocess, sys, urllib.request
+import html as _html, io, json, os, re, subprocess, sys, time
+import urllib.request, urllib.error
 
 BASE = os.path.dirname(os.path.abspath(__file__)) + '/'
 RAW = BASE + '_raw.json'
 LIST_URL = 'https://www.dapenti.com/blog/blog.asp?subjectid=70&name=xilei'
+ISSUE_URL = 'https://www.dapenti.com/blog/more.asp?name=xilei&id=%s'
 UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+BODY_RE = re.compile(r'【喷嚏图卦(\d{6,8})】')
+RETRY_STATUSES = {500, 502, 503, 504, 429}
+PROBE_MAX_OFF = 130  # 兜底向后探测的 id 跨度
 
-def get(url):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read()
+
+def get(url, retries=3):
+    last = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code not in RETRY_STATUSES:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = e
+        if attempt < retries - 1:
+            time.sleep(2 * (attempt + 1))
+    raise last
+
 
 def dec(t):
     return _html.unescape(t or '')
+
 
 def parse_seg(seg):
     """按 <p> 序列解析一段条目；微博作者段（个人主页链接）开启新组，拆成多条。
@@ -45,8 +67,9 @@ def parse_seg(seg):
         cur['imgs'] += re.findall(r'<img[^>]+src="([^"]+)"', t)
     return groups
 
+
 def fetch_issue(iid):
-    html = get('https://www.dapenti.com/blog/more.asp?name=xilei&id=%s' % iid).decode('gb2312', errors='replace')
+    html = get(ISSUE_URL % iid).decode('gb2312', errors='replace')
     m = re.search(r'<title>([^<]+)</title>', html)
     title = (m.group(1).strip() if m else '').rstrip(' -_')
     start = html.find('每天一图卦')
@@ -76,35 +99,84 @@ def fetch_issue(iid):
             items.append({'n': n, 'title': dec(plain), 'body': body_text, 'imgs': g['imgs'], 'author': g['author']})
     return {'id': iid, 'title': title, 'items': items}
 
+
+def list_latest_ids():
+    """列表页取最新期 id；故障时返回空列表走兜底探测。"""
+    try:
+        html = get(LIST_URL).decode('gb2312', errors='replace')
+        ids = []
+        for i in re.findall(r'more\.asp\?name=xilei&id=(\d+)', html):
+            if i not in ids:
+                ids.append(i)
+        return ids
+    except Exception as e:
+        print('列表页暂不可用，改用 id 兜底探测:', repr(e)[:80])
+        return []
+
+
+def probe_future_ids(raw):
+    """列表页不可用时，从已收录最新 id 向后扫描，找出未收录的正文期。"""
+    latest = max((int(k) for k in raw), default=0)
+    found = []
+    for off in range(1, PROBE_MAX_OFF + 1):
+        iid = str(latest + off)
+        if iid in raw:
+            continue
+        try:
+            html = get(ISSUE_URL % iid, retries=1).decode('gb2312', errors='replace')
+            m = re.search(r'<title>([^<]+)</title>', html)
+            t = m.group(1).strip() if m else ''
+            if BODY_RE.search(t):
+                found.append(iid)
+        except Exception:
+            continue
+    return found
+
+
 def main():
-    html = get(LIST_URL).decode('gb2312', errors='replace')
-    ids = []
-    for i in re.findall(r'more\.asp\?name=xilei&id=(\d+)', html):
-        if i not in ids:
-            ids.append(i)
-    if not ids:
-        print('no id found'); sys.exit(1)
-    latest_id = ids[0]
     raw = {}
     if os.path.exists(RAW):
         with io.open(RAW, encoding='utf-8') as f:
             raw = json.load(f)
-    if latest_id in raw:
-        print('already have', latest_id, '- no update')
+
+    ids = list_latest_ids()
+    candidates = [i for i in ids if i not in raw]
+    if not candidates:
+        candidates = probe_future_ids(raw)
+
+    if not candidates:
+        print('already up to date')
         return
-    issue = fetch_issue(latest_id)
-    raw[latest_id] = issue
+
+    new_count = 0
+    for iid in candidates:
+        try:
+            issue = fetch_issue(iid)
+            if not issue['items']:
+                print('skip empty issue', iid)
+                continue
+            raw[iid] = issue
+            new_count += 1
+            print('fetched', iid, issue['title'][:50], 'items:', len(issue['items']))
+        except Exception as e:
+            print('fetch failed', iid, repr(e)[:80])
+
+    if new_count == 0:
+        print('no new issue saved; keep current data')
+        return
+
     with io.open(RAW, 'w', encoding='utf-8') as f:
-        json.dump(raw, f, ensure_ascii=False)
-    print('fetched new issue', latest_id, issue['title'][:50], 'items:', len(issue['items']))
-    # 纯图条目 OCR（Actions 环境已装 tesseract；本地缺 tesseract 时自动跳过）
+        json.dump(raw, f, ensure_ascii=False, indent=1)
+
+    # 纯图条目 OCR（Actions 环境已装 tesseract；缺 tesseract 时自动跳过）
     try:
         subprocess.check_call([sys.executable, os.path.join(BASE, '_ocr.py')])
     except Exception as e:
         print('ocr skipped:', e)
     subprocess.check_call([sys.executable, os.path.join(BASE, '_build.py')])
     subprocess.check_call([sys.executable, os.path.join(BASE, '_render.py')])
-    print('updated OK')
+    print('updated OK, new issues:', new_count)
+
 
 if __name__ == '__main__':
     main()
