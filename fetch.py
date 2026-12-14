@@ -5,7 +5,7 @@
 4) 重建 data.json 与 index.html（保留最近 30 天）。
 容错：任何单期/列表失败都不中断整体流程，不把 workflow 标红；现有数据保留，次日重试。
 """
-import html as _html, io, json, os, re, subprocess, sys, time
+import datetime, html as _html, io, json, os, re, subprocess, sys, time
 import urllib.request, urllib.error
 
 BASE = os.path.dirname(os.path.abspath(__file__)) + '/'
@@ -75,7 +75,8 @@ def fetch_issue(iid):
     start = html.find('每天一图卦')
     if start < 0:
         start = html.find('一图卦')
-    end = html.find('来源：')
+    # 页脚"来源：喷嚏网"取最后一次出现（条目标题里可能带"（来源：xxx）"）
+    end = html.rfind('来源：')
     if start < 0 or end < 0 or end <= start:
         return {'id': iid, 'title': title, 'items': [], 'raw_len': len(html)}
     body = html[start:end]
@@ -84,7 +85,9 @@ def fetch_issue(iid):
     for k in range(1, len(parts) - 1, 2):
         n = int(parts[k])
         seg = parts[k + 1]
+        added = False
         for g in parse_seg(seg):
+            added = True
             plain = g['author'] or ''
             for t in g['texts']:
                 if t.strip():
@@ -97,6 +100,13 @@ def fetch_issue(iid):
             body_text = '\n'.join(g['texts'])
             body_text = body_text.strip()[:6000]
             items.append({'n': n, 'title': dec(plain), 'body': body_text, 'imgs': g['imgs'], 'author': g['author']})
+        if not added:
+            # 该条被 <br>/<img> 拆散成不完整 <p> 时，退回按纯文本兜底，避免整条丢失
+            plain_all = dec(re.sub(r'<[^>]+>', '\n', seg))
+            lines = [ln.strip() for ln in plain_all.splitlines() if ln.strip()]
+            items.append({'n': n, 'title': lines[0] if lines else '',
+                          'body': '\n'.join(lines)[:6000],
+                          'imgs': re.findall(r'<img[^>]+src="([^"]+)"', seg), 'author': ''})
     return {'id': iid, 'title': title, 'items': items}
 
 
@@ -133,6 +143,45 @@ def probe_future_ids(raw):
     return found
 
 
+def issue_date(raw, iid):
+    m = BODY_RE.search(raw[iid].get('title') or '')
+    if not m:
+        return None
+    s = m.group(1)
+    if len(s) == 7:  # 个别期标题少一位数字（如 2261019）
+        for i in range(1, 8):
+            t = s[:i] + '0' + s[i:]
+            if t[:4].isdigit() and 1 <= int(t[4:6]) <= 12 and 1 <= int(t[6:8]) <= 31:
+                s = t
+                break
+    try:
+        return datetime.date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+    except ValueError:
+        return None
+
+
+def probe_gap_ids(raw):
+    """已收录期之间存在日期空档时，扫描相邻 id 之间漏掉的正文期（id 早于最新期的情况）。"""
+    dated = sorted(((issue_date(raw, k) or datetime.date(1970, 1, 1)), int(k)) for k in raw)
+    found = []
+    for (d1, i1), (d2, i2) in zip(dated, dated[1:]):
+        if (d2 - d1).days <= 1 or i2 - i1 <= 1:
+            continue
+        for iid in range(i1 + 1, i2):
+            sid = str(iid)
+            if sid in raw:
+                continue
+            try:
+                html = get(ISSUE_URL % sid, retries=1).decode('gb2312', errors='replace')
+                m = re.search(r'<title>([^<]+)</title>', html)
+                t = m.group(1).strip() if m else ''
+                if BODY_RE.search(t):
+                    found.append(sid)
+            except Exception:
+                continue
+    return found
+
+
 def main():
     raw = {}
     if os.path.exists(RAW):
@@ -143,6 +192,8 @@ def main():
     candidates = [i for i in ids if i not in raw]
     if not candidates:
         candidates = probe_future_ids(raw)
+    if not candidates:
+        candidates = probe_gap_ids(raw)
 
     if not candidates:
         print('already up to date')
